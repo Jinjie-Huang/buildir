@@ -122,6 +122,8 @@ std::vector<Action> Project::actions(const std::vector<std::string> &order) {
       }
       link.command = tools_.link(language, objects, target.output,
           target.output.filename().string(), shared, architectures);
+      auto runtimes = tools_.runtimeInputs(language);
+      objects.insert(objects.end(), runtimes.begin(), runtimes.end());
       identity = tools_.identity(language);
     }
     link.inputs = objects;

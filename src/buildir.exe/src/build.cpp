@@ -83,6 +83,17 @@ void Project::build(const std::vector<std::string> &roots) {
   auto ninja = findExecutable(options_.ninja.empty() ? "ninja" : options_.ninja);
   if (ninja.empty())
     throw std::runtime_error("Ninja not found; install ninja or use --ninja PATH");
+  auto versionResult = execute({ninja.string(), "--version"}, options_.root);
+  while (!versionResult.output.empty() &&
+         (versionResult.output.back() == '\n' || versionResult.output.back() == '\r'))
+    versionResult.output.pop_back();
+  std::istringstream version(versionResult.output);
+  int major = 0, minor = 0;
+  char dot = 0;
+  if (versionResult.status != 0 || !(version >> major >> dot >> minor) ||
+      dot != '.' || minor < 0 || major < 1 || (major == 1 && minor < 10))
+    throw std::runtime_error("Ninja 1.10+ is required; found " +
+                             versionResult.output + " at " + ninja.string());
   auto graph = configure(roots);
   for (const auto &action : graph) {
     fs::remove(action.result);

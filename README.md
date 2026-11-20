@@ -36,6 +36,13 @@ CXX=g++ sh src/bootstrap/bootstrap.sh
 `CXX`, `NVCC`, `HIPCC`, `SYCLCXX`, and `AR` each name **one executable**, not a
 shell command such as `ccache clang++`.
 
+Bootstrap checks the Ninja version before compiling. Bootstrap and native C++
+link planning probe `std::filesystem` with the selected compiler, adding its
+`libstdc++fs.a` only when required (for example, Clang using GCC 8's standard
+library). CUDA links use the same C++ host compiler policy. Configure caches
+the probe result against compiler identity and source/header contents; an
+additional filesystem runtime is tracked by content as a link input.
+
 ## Directory protocol
 
 All project-owned source code, public/private headers, GPU code, bootstrap
@@ -160,7 +167,8 @@ SHA-256 state checks → local artifact cache or toolchain execution
 
 `buildir configure [targets...] [options]` generates the graph and compilation
 database without compiling objects or linking artifacts. Configuration invokes
-compiler dependency scans and writes their reusable metadata under `build/`.
+compiler dependency scans and toolchain capability probes, and writes their
+reusable metadata under `build/`.
 `buildir build` configures and invokes Ninja. You can also run `ninja -C build`
 directly, including target aliases from the configured dependency closure.
 

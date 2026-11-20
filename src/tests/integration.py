@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -278,6 +279,94 @@ class BuildirIntegration(unittest.TestCase):
         wrapper.write_text(f'#!/bin/sh\n# changed wrapper\nexec "{compiler}" "$@"\n')
         self.assertIn("2 compiled", self.invoke("build", "--cxx", str(wrapper)))
 
+    def filesystem_compiler(self, mode):
+        compiler = shutil.which(os.environ.get("CXX", "c++"))
+        self.assertIsNotNone(compiler)
+        runtime = self.root / "toolchain/libstdc++fs.a"
+        runtime.parent.mkdir()
+        name = subprocess.check_output(
+            [compiler, "-print-file-name=libstdc++fs.a"], text=True).strip()
+        if Path(name).is_file():
+            shutil.copyfile(name, runtime)
+        else:
+            subprocess.run(["ar", "rcs", str(runtime)], check=True)
+        log = self.root / "filesystem-probes.jsonl"
+        wrapper = self.put("src/compiler.py", f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+runtime = {str(runtime)!r}
+if '-print-file-name=libstdc++fs.a' in args:
+    print(runtime)
+    sys.exit(0)
+probe = any(Path(arg).name == 'filesystem.cpp' for arg in args)
+if probe:
+    with open({str(log)!r}, 'a') as output:
+        output.write(json.dumps(args) + '\\n')
+    if {mode!r} == 'broken' or ({mode!r} == 'fallback' and runtime not in args):
+        print('test compiler: filesystem runtime is required', file=sys.stderr)
+        sys.exit(1)
+if {mode!r} == 'builtin' and '-o' in args and '-c' not in args:
+    args.append(runtime)
+os.execv({compiler!r}, [{compiler!r}, *args])
+""")
+        wrapper.chmod(0o755)
+        self.put("src/app.exe/main.cpp", "#include <filesystem>\n"
+                 'int main() { return std::filesystem::exists(".") ? 0 : 1; }\n')
+        return compiler, wrapper, runtime, log
+
+    def test_filesystem_runtime_probe_reuse_and_content_invalidation(self):
+        compiler, wrapper, runtime, log = self.filesystem_compiler("fallback")
+        self.invoke("build", "--cxx", str(wrapper))
+        self.executable("app")
+        probes = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(probes), 2)
+        self.assertNotIn(str(runtime), probes[0])
+        self.assertIn(str(runtime), probes[1])
+        state = self.root / "build/meta/targets/app.exe.state"
+        self.assertIn(str(runtime), state.read_text())
+        self.assertIn("0 compiled, 0 linked/archived",
+                      self.invoke("build", "--cxx", str(wrapper)))
+        self.ninja()
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+
+        original = runtime.read_bytes()
+        stat = runtime.stat()
+        source = self.put("toolchain/marker.cpp", "int runtime_marker() { return 0; }\n")
+        object_path = runtime.parent / "marker.o"
+        subprocess.run([compiler, "-c", str(source), "-o", str(object_path)], check=True)
+        subprocess.run(["ar", "rcs", str(runtime), str(object_path)], check=True)
+        os.utime(runtime, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.assertIn("0 compiled, 1 linked/archived",
+                      self.invoke("build", "--cxx", str(wrapper)))
+        self.assertEqual(len(log.read_text().splitlines()), 4)
+        self.executable("app")
+        runtime.write_bytes(original)
+        os.utime(runtime, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.assertIn("0 compiled, 0 linked/archived, 1 restored",
+                      self.invoke("build", "--cxx", str(wrapper)))
+        self.executable("app")
+
+    def test_filesystem_builtin_runtime_needs_no_explicit_library(self):
+        _, wrapper, runtime, log = self.filesystem_compiler("builtin")
+        self.invoke("build", "--cxx", str(wrapper))
+        self.executable("app")
+        self.assertEqual(len(log.read_text().splitlines()), 1)
+        state = self.root / "build/meta/targets/app.exe.state"
+        self.assertNotIn(str(runtime), state.read_text())
+        result = next((self.root / "build/meta/toolchains").glob("*/filesystem.library"))
+        self.assertEqual(result.read_text(), "")
+        self.invoke("build", "--cxx", str(wrapper))
+        self.assertEqual(len(log.read_text().splitlines()), 1)
+
+    def test_filesystem_link_failure_has_clear_diagnostic(self):
+        _, wrapper, _, log = self.filesystem_compiler("broken")
+        output = self.invoke("configure", "--cxx", str(wrapper), success=False)
+        self.assertIn("C++ compiler cannot link std::filesystem", output)
+        self.assertIn("filesystem runtime is required", output)
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+        self.assertFalse((self.root / "build/build.ninja").exists())
+
     def test_build_directory_symlink_is_rejected(self):
         self.basic()
         outside = Path(self.temporary.name) / "outside"
@@ -444,6 +533,38 @@ class BuildirIntegration(unittest.TestCase):
         self.basic()
         self.assertIn("Ninja not found", self.invoke(
             "build", "--ninja", "/nonexistent/ninja", success=False))
+
+    def test_old_ninja_is_rejected_before_configuration(self):
+        self.basic()
+        ninja = self.put("tools/ninja", "#!/bin/sh\nprintf '%s\\n' '1.8.2'\n")
+        ninja.chmod(0o755)
+        output = self.invoke("build", "--ninja", str(ninja), success=False)
+        self.assertIn("Ninja 1.10+ is required; found 1.8.2", output)
+        self.assertFalse((self.root / "build/build.ninja").exists())
+        self.assertFalse((self.root / "build/obj").exists())
+
+    def test_bootstrap_checks_ninja_before_invoking_compiler(self):
+        bootstrap = self.root / "src/bootstrap/bootstrap.sh"
+        bootstrap.parent.mkdir(parents=True)
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "bootstrap/bootstrap.sh",
+                        bootstrap)
+        marker = self.root / "compiler-invoked"
+        compiler = self.put("tools/compiler", f"#!{sys.executable}\n"
+                            f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
+                            "raise SystemExit(1)\n")
+        compiler.chmod(0o755)
+        for version, accepted in (("1.8.2", False), ("invalid", False), ("2", False),
+                                  ("1.10.0", True), ("2.0.0", True)):
+            with self.subTest(version=version):
+                marker.unlink(missing_ok=True)
+                ninja = self.put("tools/ninja", f"#!/bin/sh\nprintf '%s\\n' '{version}'\n")
+                ninja.chmod(0o755)
+                env = dict(os.environ, CXX=str(compiler),
+                           PATH=str(ninja.parent) + os.pathsep + os.environ["PATH"])
+                result = subprocess.run(["sh", str(bootstrap)], env=env,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(marker.exists(), accepted, result.stderr)
 
 
 if __name__ == "__main__":

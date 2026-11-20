@@ -39,6 +39,7 @@ public:
   std::string identity(Language language);
   std::string archiver();
   std::string archiverIdentity();
+  std::vector<fs::path> runtimeInputs(Language language);
   std::vector<std::string>
   scan(Language language, const fs::path &source, const fs::path &depfile,
        const std::vector<fs::path> &includes, bool pic,
@@ -61,6 +62,9 @@ private:
   std::map<Language, std::string> identities_;
   std::string ar_;
   std::string arIdentity_;
+  bool filesystemProbed_ = false;
+  fs::path filesystemLibrary_;
+  void probeFilesystem();
   std::string resolve(const std::string &name, const std::string &description);
   std::string identify(const std::string &path);
   std::vector<std::string>
