@@ -1,0 +1,37 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            compiler: g++
+          - os: ubuntu-latest
+            compiler: clang++
+          - os: macos-latest
+            compiler: clang++
+    runs-on: ${{ matrix.os }}
+    env:
+      CXX: ${{ matrix.compiler }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Ninja
+        run: python3 -m pip install ninja
+      - name: Bootstrap and self-build
+        run: sh src/bootstrap/bootstrap.sh
+      - name: Native tests
+        run: build/bin/buildir test
+      - name: Integration tests
+        run: python3 src/tests/integration.py -v
+      - name: Self-host convergence
+        run: python3 src/tests/self_host.py
